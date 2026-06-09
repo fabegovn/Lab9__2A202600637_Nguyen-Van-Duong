@@ -13,6 +13,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 CUSTOMER_AGENT_URL = os.getenv("CUSTOMER_AGENT_URL", "http://localhost:10100")
+A2A_TIMEOUT_SECONDS = float(os.getenv("A2A_TIMEOUT_SECONDS", "900"))
 
 QUESTION = (
     "If a company breaks a contract and avoids taxes, "
@@ -25,7 +26,7 @@ async def main() -> None:
     print(f"Question: {QUESTION}")
     print("-" * 60)
 
-    async with httpx.AsyncClient(timeout=300.0) as http_client:
+    async with httpx.AsyncClient(timeout=A2A_TIMEOUT_SECONDS) as http_client:
         # Resolve agent card
         card_url = f"{CUSTOMER_AGENT_URL}/.well-known/agent.json"
         try:
@@ -60,8 +61,14 @@ async def main() -> None:
             params=MSP(message=message),
         )
 
-        print("Sending request (this may take 30-60s while agents chain)...\n")
-        response = await client.send_message(request)
+        print(
+            "Sending request (this can take several minutes while agents chain, "
+            "especially on free models)...\n"
+        )
+        response = await client.send_message(
+            request,
+            http_kwargs={"timeout": A2A_TIMEOUT_SECONDS},
+        )
 
         # Parse response
         result_text = ""

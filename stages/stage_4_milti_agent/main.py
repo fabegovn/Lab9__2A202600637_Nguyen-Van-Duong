@@ -4,7 +4,7 @@ Multiple specialised agents collaborate on a complex legal question.
 This mirrors Stage 5's architecture (law_agent/graph.py) but runs
 entirely in-process — no HTTP, no A2A protocol, no separate servers.
 
-Graph: analyze_law -> check_routing -> parallel [call_tax, call_compliance] -> aggregate -> END
+Graph: analyze_law -> check_routing -> parallel [call_tax, call_compliance, privacy] -> aggregate -> END
 """
 
 import asyncio
@@ -17,7 +17,6 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.tools import tool
-
 from common.llm import get_llm
 
 # ---------------------------------------------------------------------------
@@ -114,8 +113,10 @@ class LegalState(TypedDict):
     law_analysis: str
     needs_tax: bool
     needs_compliance: bool
+    needs_privacy: bool
     tax_result: Annotated[str, _last_wins]
     compliance_result: Annotated[str, _last_wins]
+    privacy_result: Annotated[str, _last_wins]
     final_answer: str
 
 
@@ -152,9 +153,11 @@ async def check_routing(state: LegalState) -> dict:
                 'You are a legal routing expert. Based on the question, decide whether '
                 'specialist sub-agents are needed.\n'
                 'Reply with ONLY valid JSON — no markdown, no extra text:\n'
-                '{"needs_tax": <true|false>, "needs_compliance": <true|false>}\n\n'
+                '{"needs_tax": <true|false>, "needs_compliance": <true|false>, '
+                '"needs_privacy": <true|false>}\n\n'
                 'needs_tax = true  → question involves tax law, IRS, tax evasion, penalties\n'
-                'needs_compliance = true → question involves regulatory compliance, SEC, SOX, AML, FCPA'
+                'needs_compliance = true → question involves regulatory compliance, SEC, SOX, AML, FCPA\n'
+                'needs_privacy = true → question involves personal data, GDPR, CCPA, consent, privacy'
             )
         ),
         HumanMessage(content=state["question"]),
@@ -170,12 +173,13 @@ async def check_routing(state: LegalState) -> dict:
     try:
         parsed = json.loads(raw)
     except json.JSONDecodeError:
-        parsed = {"needs_tax": True, "needs_compliance": True}
+        parsed = {"needs_tax": True, "needs_compliance": True, "needs_privacy": True}
 
     needs_tax = bool(parsed.get("needs_tax", True))
     needs_compliance = bool(parsed.get("needs_compliance", True))
-    print(f"  [Node: check_routing] needs_tax={needs_tax}, needs_compliance={needs_compliance}")
-    return {"needs_tax": needs_tax, "needs_compliance": needs_compliance}
+    needs_privacy = bool(parsed.get("needs_privacy", True))
+    print(f"  [Node: check_routing] needs_tax={needs_tax}, needs_compliance={needs_compliance}, needs_privacy={needs_privacy}")
+    return {"needs_tax": needs_tax, "needs_compliance": needs_compliance, "needs_privacy": needs_privacy}
 
 
 def route_to_specialists(state: LegalState) -> list[Send]:
@@ -185,6 +189,8 @@ def route_to_specialists(state: LegalState) -> list[Send]:
         sends.append(Send("call_tax_specialist", state))
     if state.get("needs_compliance"):
         sends.append(Send("call_compliance_specialist", state))
+    if state.get("needs_privacy"):
+        sends.append(Send("privacy_agent", state))
     if not sends:
         sends.append(Send("aggregate", state))
     return sends
@@ -247,6 +253,8 @@ async def aggregate(state: LegalState) -> dict:
         sections.append(f"## Tax Analysis\n{state['tax_result']}")
     if state.get("compliance_result"):
         sections.append(f"## Regulatory Compliance Analysis\n{state['compliance_result']}")
+    if state.get("privacy_result"):
+        sections.append(f"## Privacy Analysis\n{state['privacy_result']}")
 
     combined = "\n\n---\n\n".join(sections)
 
@@ -265,6 +273,29 @@ async def aggregate(state: LegalState) -> dict:
     print(f"  [Node: aggregate] Done ({len(result.content)} chars)")
     return {"final_answer": result.content}
 
+async def privacy_agent(state: LegalState) -> dict:
+    """Privacy specialist agent."""
+    print("\n  [Node: privacy_agent] Privacy specialist agent starting...")
+    llm = get_llm()
+    messages = [
+        SystemMessage(
+            content=(
+                "You are a privacy and data protection specialist with expertise in GDPR, "
+                "CCPA, consent, personal data processing, breach notification, and user data "
+                "sharing. Keep your response under 200 words."
+            )
+        ),
+        HumanMessage(
+            content=(
+                f"Original question: {state['question']}\n\n"
+                f"Legal analysis so far: {state.get('law_analysis', 'N/A')}\n\n"
+                "Analyze any privacy and data protection issues."
+            )
+        ),
+    ]
+    result = await llm.ainvoke(messages)
+    print(f"  [Node: privacy_agent] Done ({len(result.content)} chars)")
+    return {"privacy_result": result.content}
 
 # ---------------------------------------------------------------------------
 # Graph construction (mirrors law_agent/graph.py topology)
@@ -279,19 +310,32 @@ def create_graph():
     graph.add_node("call_tax_specialist", call_tax_specialist)
     graph.add_node("call_compliance_specialist", call_compliance_specialist)
     graph.add_node("aggregate", aggregate)
+    graph.add_node("privacy_agent", privacy_agent)
 
     graph.set_entry_point("analyze_law")
     graph.add_edge("analyze_law", "check_routing")
     graph.add_conditional_edges(
         "check_routing",
         route_to_specialists,
-        ["call_tax_specialist", "call_compliance_specialist", "aggregate"],
+        ["call_tax_specialist", "call_compliance_specialist", "privacy_agent", "aggregate"],
     )
     graph.add_edge("call_tax_specialist", "aggregate")
     graph.add_edge("call_compliance_specialist", "aggregate")
+    graph.add_edge("privacy_agent", "aggregate")
     graph.add_edge("aggregate", END)
 
     return graph.compile()
+
+
+def display_graph(graph) -> None:
+    """Display the graph image in notebooks when IPython is available."""
+    try:
+        from IPython.display import Image, display
+    except ImportError:
+        print("\n[Graph image skipped: IPython is not installed in this environment]")
+        return
+
+    display(Image(graph.get_graph().draw_mermaid_png()))
 
 
 QUESTION = "If a company breaks a contract and avoids taxes, what are the legal and regulatory consequences?"
@@ -305,11 +349,11 @@ async def main():
     print("[How it works]")
     print("  1. Lead attorney agent analyses the question")
     print("  2. Router decides which specialist agents are needed")
-    print("  3. Tax + Compliance specialists run IN PARALLEL (LangGraph Send API)")
+    print("  3. Tax + Compliance + Privacy specialists run IN PARALLEL (LangGraph Send API)")
     print("  4. Aggregator combines all analyses into a final answer")
     print()
     print("[Graph topology]")
-    print("  analyze_law -> check_routing -> [call_tax + call_compliance] -> aggregate -> END")
+    print("  analyze_law -> check_routing -> [call_tax + call_compliance + privacy] -> aggregate -> END")
     print()
     print(f"Question: {QUESTION}")
     print("-" * 70)
@@ -321,9 +365,11 @@ async def main():
         "law_analysis": "",
         "needs_tax": False,
         "needs_compliance": False,
+        "needs_privacy": False,
         "tax_result": "",
         "compliance_result": "",
         "final_answer": "",
+        "privacy_result": "",
     })
 
     print("\n" + "=" * 70)
@@ -335,7 +381,7 @@ async def main():
     print("-" * 70)
     print("[Improvements over Stage 3]")
     print("  + Specialisation: each agent has domain-specific expertise")
-    print("  + Parallel execution: tax + compliance agents run concurrently")
+    print("  + Parallel execution: tax + compliance + privacy agents run concurrently")
     print("  + Better quality: specialist prompts produce deeper analysis")
     print("  + Structured flow: explicit graph topology with routing logic")
     print()
@@ -356,8 +402,10 @@ async def main():
     print("and deploys each agent as an independent A2A service. Run it with:")
     print("  ./start_all.sh && python test_client.py")
     print("=" * 70)
+    display_graph(graph)
 
 
 if __name__ == "__main__":
     load_dotenv()
     asyncio.run(main())
+
